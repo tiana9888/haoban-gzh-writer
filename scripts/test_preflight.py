@@ -34,6 +34,28 @@ class PreflightTests(unittest.TestCase):
         result = inspect_text(article() + "## 参考来源\n[1] 我整理的资料。\n不是甲，而是乙。")
         self.assertFalse(result["hard"])
 
+    def test_multiplatform_delivery_is_excluded(self):
+        for label in ["多平台配套文案", "配套文案", "自检说明"]:
+            for marker in [f"## {label}", f"**{label}**"]:
+                with self.subTest(marker=marker):
+                    before = inspect_text(article())
+                    after = inspect_text(article() + f"\n{marker}\n1. 我的健康记录\n不是甲，而是乙。")
+                    self.assertEqual(before["hard"], after["hard"])
+                    for metric in ["subheads", "bold", "paragraphs", "body_chinese_chars", "first_person_hits"]:
+                        self.assertEqual(before["metrics"][metric], after["metrics"][metric])
+
+    def test_wrapped_multiplatform_delivery_is_excluded(self):
+        text = "# 健康记录\n## 正文\n正常正文。\n## 多平台配套文案\n### 小红书笔记\n1. 我继续记录。"
+        result = inspect_text(text)
+        self.assertFalse(result["hard"])
+        self.assertTrue(result["metrics"]["wrapped"])
+        self.assertEqual(result["metrics"]["body_end_line"], 3)
+
+    def test_multiplatform_label_inside_body_does_not_truncate(self):
+        for value in ["正文提及多平台配套文案。", "## 配套文案的写作方式"]:
+            with self.subTest(value=value):
+                self.assertIn("W1", self.rules(inspect_text(article(value + "\n我继续记录。"))))
+
     def test_inline_source_heading_does_not_truncate(self):
         result = inspect_text(article("正文中提及 ## 参考来源 并不结束。\n我继续讲述。"))
         self.assertIn("W1", self.rules(result))
@@ -240,6 +262,119 @@ class PreflightTests(unittest.TestCase):
                 inspect_text(article(), **args)
         with self.assertRaises(ValueError):
             inspect_text(None)
+
+    def test_end_source_label_variants(self):
+        base = article("理解报告需要结合具体情况。就诊前可以整理已有问题。欢迎留言交流准备经验。")
+        before = inspect_text(base)
+        for label in ["## 文末来源", "## 文末来源：", "## **文末来源**", "文末来源", "文末来源：", "**文末来源**", "__文末来源__", "**文末来源：**", "**文末来源**："]:
+            with self.subTest(label=label):
+                after = inspect_text(base + label + "\n[1] 我整理。不是甲，而是乙。\n## 多平台配套文案\n我继续分享。")
+                self.assertEqual(before["hard"], after["hard"])
+                self.assertEqual(before["metrics"], after["metrics"])
+
+    def test_end_source_inline_does_not_truncate(self):
+        for label in ["正文提到文末来源。", "## 文末来源的整理方法"]:
+            with self.subTest(label=label):
+                self.assertIn("W1", self.rules(inspect_text(article(label + "\n我记录。"))))
+
+    def test_wrapped_end_source_boundary(self):
+        result = inspect_text("# 健康记录\n## 正文\n正常正文。\n文末来源\n[1] 我整理。")
+        self.assertFalse(result["hard"])
+        self.assertEqual(result["metrics"]["body_end_line"], 3)
+
+    def test_ending_three_sentences_and_interaction(self):
+        result = inspect_text(article("理解报告需要结合具体情况。\n就诊前可以整理已有问题。\n欢迎留言交流准备经验。"))
+        self.assertEqual(result["metrics"]["ending"]["candidate_sentences"], 3)
+        self.assertTrue(result["metrics"]["ending"]["interaction_keyword_found"])
+        self.assertNotIn("结尾句数", self.rules(result, "warn"))
+        self.assertNotIn("结尾互动", self.rules(result, "warn"))
+        self.assertIn("结尾语义", self.rules(result, "review"))
+        self.assertEqual(result["status"], "review_required")
+
+    def test_ending_less_than_three_only_warns(self):
+        result = inspect_text(article("就诊前整理问题。欢迎留言交流。"))
+        self.assertIn("结尾句数", self.rules(result, "warn"))
+        self.assertFalse(result["hard"])
+        self.assertEqual(result["metrics"]["ending"]["candidate_sentences"], 2)
+
+    def test_ending_interaction_missing_only_warns(self):
+        result = inspect_text(article("健康信息需准确理解。就诊前整理问题。已有资料可以带给医生。"))
+        self.assertIn("结尾互动", self.rules(result, "warn"))
+        self.assertFalse(result["hard"])
+
+    def test_ending_three_paragraphs_and_line_number(self):
+        result = inspect_text(article("## 日常准备\n主体内容。\n\n主题回扣。\n\n整理问题。\n\n欢迎留言交流。"))
+        ending = result["metrics"]["ending"]
+        self.assertEqual(ending["candidate_sentences"], 3)
+        self.assertEqual(ending["candidate_start_line"], 6)
+
+    def test_ending_does_not_borrow_previous_section(self):
+        result = inspect_text(article("## 前节\n甲。乙。欢迎留言。\n\n## 后节\n整理问题。"))
+        self.assertEqual(result["metrics"]["ending"]["candidate_sentences"], 1)
+        self.assertFalse(result["metrics"]["ending"]["interaction_keyword_found"])
+
+    def test_ending_sources_cannot_supply_interaction(self):
+        result = inspect_text(article("甲。乙。丙。") + "## 文末来源\n留言。收藏。转发。")
+        self.assertFalse(result["metrics"]["ending"]["interaction_keyword_found"])
+        self.assertEqual(result["metrics"]["ending"]["candidate_sentences"], 3)
+
+    def test_brand_qa_cannot_replace_ending(self):
+        result = inspect_text(article("医院的报告看不懂？看医生前不知道问什么？问问好伴AI。"))
+        self.assertIn("品牌位置", self.rules(result, "warn"))
+        self.assertIn("结尾互动", self.rules(result, "warn"))
+        self.assertIn("结尾语义", self.rules(result, "review"))
+
+    def test_brand_qa_before_ending(self):
+        result = inspect_text(article("报告相关问题可整理。问问好伴AI。\n\n理解已有信息有助于准备。\n\n就诊前整理问题。\n\n可以收藏这份准备要点，转发给陪诊家人。"))
+        self.assertNotIn("品牌位置", self.rules(result, "warn"))
+        self.assertNotIn("结尾互动", self.rules(result, "warn"))
+        self.assertIn("结尾语义", self.rules(result, "review"))
+
+    def test_ending_punctuation_not_extra_sentences(self):
+        result = inspect_text(article("准备好了吗？！欢迎留言！！！尚未结束的片段"))
+        self.assertEqual(result["metrics"]["ending"]["candidate_sentences"], 2)
+        self.assertIn("结尾句数", self.rules(result, "warn"))
+
+    def test_ending_keyword_is_not_semantic_approval(self):
+        result = inspect_text(article("主题已经展开。内容无需收藏。内容无需转发。"))
+        self.assertTrue(result["metrics"]["ending"]["interaction_keyword_found"])
+        self.assertIn("结尾语义", self.rules(result, "review"))
+        self.assertEqual(result["status"], "review_required")
+
+    def test_partial_skips_full_article_requirements(self):
+        for text in ["正常局部正文。", "# 仅一个标题", "## 大纲\n说明结构。"]:
+            with self.subTest(text=text):
+                result = inspect_text(text, partial=True)
+                self.assertFalse(result["hard"])
+                self.assertNotIn("STRUCTURE", self.rules(result, "warn"))
+                self.assertNotIn("结尾句数", self.rules(result, "warn"))
+                self.assertNotIn("结尾互动", self.rules(result, "warn"))
+                self.assertNotIn("结尾语义", self.rules(result, "review"))
+                self.assertFalse(result["metrics"]["ending"]["checked"])
+                self.assertEqual(result["metrics"]["scope"], "partial")
+
+    def test_partial_retains_lexical_rules(self):
+        for text, rule in [("我认为。", "W1"), ("不是甲，而是乙。", "R1"), ("1、正文步骤。", "G2")]:
+            with self.subTest(text=text):
+                self.assertIn(rule, self.rules(inspect_text(text, partial=True)))
+        self.assertIn("W1", self.rules(inspect_text("# 我的健康记录", partial=True)))
+
+    def test_partial_empty_and_bad_parameter(self):
+        self.assertIn("STRUCTURE", self.rules(inspect_text("", partial=True)))
+        for value in [1, "yes", None]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                inspect_text(article(), partial=value)
+
+    def test_cli_partial_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "局部稿.md"
+            path.write_text("局部内容。", encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(main([str(path), "--partial", "--json"]), 0)
+            report = json.loads(output.getvalue())
+            self.assertFalse(report["metrics"]["ending"]["checked"])
+            self.assertEqual(report["version"], "2.2.0")
 
     def test_cli_exit_codes_json_and_read_only(self):
         with tempfile.TemporaryDirectory() as directory:

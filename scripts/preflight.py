@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""好伴AI 稿件只读预检 v2.0.0。
+"""好伴AI 稿件只读预检 v2.2.0。
 
-inspect_text(text, subheads=3, bold_min=6, bold_max=8) 返回结构化报告。
+inspect_text(text, subheads=3, bold_min=6, bold_max=8, partial=False) 返回结构化报告。
+默认检查完整稿；--partial 跳过完整稿结构、统计目标提示和结尾初筛。
+结尾仅为末尾至多三段的候选，句末标点与互动词不能证明语义合格。
 退出码：0 无机器硬错误、语义待核；1 有机器硬错误；2 输入错误。
 不修改稿件，不检查图片，不估算 AI 率，机器检测不代表可以发布。
 """
@@ -12,9 +14,9 @@ import re
 import sys
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.2.0"
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
-END_NAMES = {"参考来源", "参考资料", "来源", "交付包", "交付说明", "自检报告", "质检报告"}
+END_NAMES = {"文末来源", "参考来源", "参考资料", "来源", "交付包", "交付说明", "自检报告", "自检说明", "质检报告", "多平台配套文案", "配套文案"}
 META_NAMES = END_NAMES | {"正文", "标题备选", "候选标题", "标题候选", "选题评估", "标题方案"}
 CANDIDATE_NAMES = {"标题备选", "候选标题", "标题候选", "标题方案", "5版标题", "5 版标题", "五版标题", "标题清单"}
 META_NAMES |= CANDIDATE_NAMES
@@ -52,10 +54,9 @@ def _heading(line):
 
 def _section(line):
     level, name = _heading(line)
-    if level:
-        return name
-    # 只接受独占整行的标签，不因正文提及“参考来源”而截断。
-    return re.sub(r"^(?:\*\*|__)(.*?)(?:\*\*|__)$", r"\1", line.strip()).rstrip("：:")
+    # 只接受独占整行的标签；允许标题、加粗及内外冒号，不匹配正文提及。
+    label = (name if level else line.strip()).rstrip("：:").strip()
+    return re.sub(r"^(?:\*\*|__)(.*?)(?:\*\*|__)$", r"\1", label).rstrip("：:").strip()
 
 
 def _extract(lines):
@@ -106,10 +107,31 @@ def _quote_ranges(text):
     return ranges
 
 
-def inspect_text(text, subheads=3, bold_min=6, bold_max=8):
+def _ending_candidate(body):
+    """只定位末节尾部候选；不推断无标题结尾的真实语义边界。"""
+    blocks = []
+    current = []
+    for n, line in body:
+        if _heading(line)[0]:
+            blocks = []
+            current = []
+        elif not line.strip():
+            if current:
+                blocks.append(current)
+                current = []
+        elif not re.fullmatch(r"\s*(?:!\[[^\]]*\]\([^)]*\)|<!--.*?-->|---+)\s*", line):
+            current.append((n, line.strip()))
+    if current:
+        blocks.append(current)
+    return blocks[-3:]
+
+
+def inspect_text(text, subheads=3, bold_min=6, bold_max=8, partial=False):
     """返回 hard/warn/review 与原稿行号；无硬错误时仍需人工核稿。"""
     if not isinstance(text, str):
         raise ValueError("text 必须为字符串")
+    if type(partial) is not bool:
+        raise ValueError("partial 必须为布尔值")
     if any(type(value) is not int or value < 0 for value in (subheads, bold_min, bold_max)):
         raise ValueError("结构参数必须为非负整数")
     if bold_min > bold_max:
@@ -118,20 +140,22 @@ def inspect_text(text, subheads=3, bold_min=6, bold_max=8):
     body, titles, candidates, wrapped = _extract(lines)
     result = {"version": VERSION, "status": "review_required", "hard": [], "warn": [], "review": [], "metrics": {}}
     hard, warn, review = result["hard"], result["warn"], result["review"]
-    if len(titles) != 1:
+    if not partial and len(titles) != 1:
         hard.append(_item("STRUCTURE", f"有效主标题数量为 {len(titles)}，应为 1"))
     prose = [(n, line) for n, line in body if not _heading(line)[0]]
     meaningful = [line for _, line in prose if re.search(r"[\u4e00-\u9fffA-Za-z]", line)
                   and not re.fullmatch(r"\s*(?:!\[[^\]]*\]\([^)]*\)|<!--.*?-->)\s*", line)]
-    if not meaningful:
+    if not meaningful and not partial:
         hard.append(_item("STRUCTURE", "无有效正文"))
+    if partial and not re.search(r"[\u4e00-\u9fffA-Za-z]", text):
+        hard.append(_item("STRUCTURE", "无有效局部内容"))
 
     subhead_lines = [(n, line) for n, line in body if _heading(line)[0] >= 2]
     bold_text = "\n".join(line for _, line in prose)
     bold_count = len(re.findall(r"\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__", bold_text))
-    if len(subhead_lines) != subheads:
+    if not partial and len(subhead_lines) != subheads:
         warn.append(_item("STRUCTURE", f"小标题 {len(subhead_lines)} 个，建议 {subheads} 个"))
-    if not bold_min <= bold_count <= bold_max:
+    if not partial and not bold_min <= bold_count <= bold_max:
         warn.append(_item("STRUCTURE", f"正文加粗 {bold_count} 处，建议 {bold_min}–{bold_max} 处"))
 
     table_sequence_columns = set()
@@ -200,12 +224,33 @@ def inspect_text(text, subheads=3, bold_min=6, bold_max=8):
     lengths = [len(re.sub(r"\*\*|__", "", p)) for p in paragraphs]
     if lengths and max(lengths) > 80:
         warn.append(_item("W3", f"最长自然段 {max(lengths)} 字，建议检查手机阅读体验"))
+    ending = {"checked": not partial, "candidate_start_line": None,
+              "candidate_sentences": None, "interaction_keyword_found": None}
+    if partial:
+        review.append(_item("检查范围", "局部模式：跳过完整稿标题/正文结构、数量目标及结尾要求；工作材料编号须人工区分，事实安全仍需审核"))
+    else:
+        blocks = _ending_candidate(body)
+        candidate = "\n\n".join("".join(line for _, line in block) for block in blocks)
+        plain_ending = re.sub(r"\*\*|__", "", candidate)
+        sentences = [part for part in re.findall(r"[^。！？!?]+[。！？!?]+", plain_ending)
+                     if re.search(r"[\u4e00-\u9fffA-Za-z]", part)]
+        interaction = bool(re.search(r"留言|评论|收藏|转发|分享|交流|讨论|告诉|欢迎.{0,12}(?:说|聊|谈)", plain_ending))
+        ending.update(candidate_start_line=blocks[0][0][0] if blocks else None,
+                      candidate_sentences=len(sentences), interaction_keyword_found=interaction)
+        if len(sentences) < 3:
+            warn.append(_item("结尾句数", f"末尾候选仅识别 {len(sentences)} 句；完整稿应至少三句，人工确认真实结尾边界", ending["candidate_start_line"]))
+        if not interaction:
+            warn.append(_item("结尾互动", "末尾候选未命中互动词；人工确认是否有与主题同向的自然互动", ending["candidate_start_line"]))
+        if re.search(r"问问好伴\s*AI[。！？!?\s”’]*$", plain_ending, re.I):
+            warn.append(_item("品牌位置", "候选以品牌短问答结束；应移到相关场景并在其后完成三句最终收束", ending["candidate_start_line"]))
+        review.append(_item("结尾语义", "仅截取末节最后至多三段，以句末标点和互动词初筛；可能混入主体或遗漏结尾，也不能判断否定、引语、回扣主题、日常行动、无标题边界及单一互动方向。命中或句数达标不代表合格"))
     review.extend([
         _item("中性与语义", "人工核对标题、小标题中性、叙事视角与语义；机器不能判定可发布"),
         _item("引用", "人工核对引用说话人、出处、转述准确性及是否夹带评价"),
         _item("医学真实性", "涉及医学时人工核对证据、数据、适用人群及建议安全性；脚本不验证事实"),
     ])
     result["metrics"] = {
+        "scope": "partial" if partial else "full", "ending": ending,
         "wrapped": wrapped, "h1": len(titles), "subheads": len(subhead_lines), "bold": bold_count,
         "paragraphs": len(paragraphs), "paragraph_avg_chars": round(sum(lengths) / len(lengths), 1) if lengths else 0,
         "paragraph_max_chars": max(lengths, default=0),
@@ -230,11 +275,12 @@ def main(argv=None):
     parser.add_argument("--subheads", type=int, default=3)
     parser.add_argument("--bold-min", type=int, default=6)
     parser.add_argument("--bold-max", type=int, default=8)
+    parser.add_argument("--partial", action="store_true", help="局部检查：跳过完整稿结构、数量目标和结尾要求，保留适用词法初筛")
     parser.add_argument("--version", action="version", version=VERSION)
     try:
         args = parser.parse_args(argv)
         text = Path(args.file).read_text(encoding="utf-8-sig")
-        result = inspect_text(text, args.subheads, args.bold_min, args.bold_max)
+        result = inspect_text(text, args.subheads, args.bold_min, args.bold_max, partial=args.partial)
     except (OSError, UnicodeError, ValueError) as error:
         result = {"version": VERSION, "status": "input_error", "hard": [], "warn": [],
                   "review": [], "metrics": {}, "error": str(error)}
